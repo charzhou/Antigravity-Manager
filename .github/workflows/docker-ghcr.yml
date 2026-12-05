@@ -14,17 +14,101 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   REGISTRY: ghcr.io
+  CARGO_TERM_COLOR: always
 
 jobs:
   docker-amd64:
     name: Build & Push Docker Image (linux/amd64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Build frontend
+        run: |
+          npm ci --legacy-peer-deps --no-audit --no-fund
+          npm run build
+
+      - name: Install Linux build dependencies & mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libclang-dev \
+            mold
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri"
+          key: "docker-release-amd64"
+
+      - name: Build backend binary (release + mold)
+        working-directory: src-tauri
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo build --release --bin antigravity-tools
+
+      - name: Prepare minimal Docker build context
+        run: |
+          rm -rf .docker-stage
+          mkdir -p .docker-stage
+          cp src-tauri/target/release/antigravity-tools .docker-stage/antigravity-tools
+          cp -r dist .docker-stage/dist
+          cat <<'EOF' > .docker-stage/Dockerfile
+          FROM ubuntu:24.04
+          WORKDIR /app
+
+          RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+              tini \
+              curl \
+              libssl3 \
+              libsqlite3-0 \
+              ca-certificates \
+              libgtk-3-0 \
+              libwebkit2gtk-4.1-0 \
+              libayatana-appindicator3-1 \
+              librsvg2-2 \
+              && rm -rf /var/lib/apt/lists/*
+
+          COPY antigravity-tools /app/antigravity-tools
+          COPY dist /app/dist
+
+          ENV ABV_DIST_PATH=/app/dist
+          ENV RUST_LOG=info
+          ENV PORT=8045
+          ENV MALLOC_ARENA_MAX=2
+
+          EXPOSE 8045
+
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+              CMD curl -f --max-time 3 http://127.0.0.1:8045/health || exit 1
+
+          ENTRYPOINT ["/usr/bin/tini", "--", "/app/antigravity-tools", "--headless"]
+          EOF
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -37,7 +121,6 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve image tags
-        id: meta
         shell: bash
         run: |
           OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
@@ -59,15 +142,13 @@ jobs:
           echo "Resolved tags:"
           echo "${TAGS}"
 
-      - name: Build and push (linux/amd64)
+      - name: Build and push runtime image (linux/amd64)
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          context: .docker-stage
+          file: .docker-stage/Dockerfile
           platforms: linux/amd64
           push: true
           tags: ${{ env.DOCKER_TAGS }}
-          build-args: |
-            USE_MIRROR=false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=runtime-ubuntu2404
+          cache-to: type=gha,mode=max,scope=runtime-ubuntu2404
