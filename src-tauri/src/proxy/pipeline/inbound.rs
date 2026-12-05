@@ -2184,6 +2184,7 @@ impl InboundThinkingPipeline {
         // ④ 网关配置 effort → ⑤ "MEDIUM" 兜底
         let resolve_level_for_model = |raw_effort: Option<&str>| -> Value {
             let lower = target_model.to_lowercase();
+            let supports_minimal_level = lower.contains("flash") || lower.contains("lite");
             let official_level_value = official_level.and_then(parse_official_thinking_level_value);
 
             if lower.ends_with("-minimal") {
@@ -2191,14 +2192,15 @@ impl InboundThinkingPipeline {
             }
             if lower.ends_with("-low") || lower.ends_with("-extra-low") || lower.ends_with("-lite")
             {
-                // Bare models (e.g. gemini-4-carbon) have no `-minimal` upstream variant and route to `-low`/`-extra-low`.
-                // Preserve an explicit client/mapping `minimal`/`min` effort instead of bumping it up to `"LOW"`.
-                if raw_effort.is_some_and(|raw| {
-                    matches!(
-                        raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
-                        "minimal" | "min"
-                    )
-                }) {
+                // Only Flash/Lite models support MINIMAL upstream; Pro/Carbon/Hydrogen/Neon reject MINIMAL with HTTP 400.
+                if supports_minimal_level
+                    && raw_effort.is_some_and(|raw| {
+                        matches!(
+                            raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+                            "minimal" | "min"
+                        )
+                    })
+                {
                     return json!("MINIMAL");
                 }
                 return json!("LOW");
@@ -2224,7 +2226,11 @@ impl InboundThinkingPipeline {
             if let Some(raw) = raw_effort {
                 let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
                 if norm == "minimal" || norm == "min" {
-                    return json!("MINIMAL");
+                    return if supports_minimal_level {
+                        json!("MINIMAL")
+                    } else {
+                        json!("LOW")
+                    };
                 }
                 let wants_extended =
                     norm == "xhigh" || norm == "x-high" || norm.parse::<i64>().is_ok_and(|n| n > 4);
@@ -8705,13 +8711,27 @@ mod tests {
             json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
         );
 
-        // 5. Bare model routing to lowest physical tier (-low) still preserves explicit MINIMAL
+        // 5. Flash/Lite lowest tier preserves explicit MINIMAL, while Carbon/Pro clamps MINIMAL -> LOW (upstream rejects MINIMAL with 400)
         assert_eq!(
             crate::proxy::model_specs::resolve_bare_tiered_model_route(
                 "gemini-4-carbon",
                 Some("MINIMAL")
             ),
             Some("gemini-4-carbon-low".to_string())
+        );
+
+        let mut flash_low_minimal_gc = json!({});
+        InboundThinkingPipeline::configure_inbound_thinking(
+            "gemini-3.8-flash-low",
+            &mut flash_low_minimal_gc,
+            ClientThinkingSwitch::Enabled,
+            Some("MINIMAL"),
+            None,
+            None,
+        );
+        assert_eq!(
+            flash_low_minimal_gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
         );
 
         let mut carbon_minimal_gc = json!({});
@@ -8725,7 +8745,21 @@ mod tests {
         );
         assert_eq!(
             carbon_minimal_gc["thinkingConfig"],
-            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
+            json!({ "includeThoughts": true, "thinkingLevel": "LOW" })
+        );
+
+        let mut carbon_bare_minimal_gc = json!({});
+        InboundThinkingPipeline::configure_inbound_thinking(
+            "gemini-4-carbon",
+            &mut carbon_bare_minimal_gc,
+            ClientThinkingSwitch::Enabled,
+            Some("MINIMAL"),
+            None,
+            None,
+        );
+        assert_eq!(
+            carbon_bare_minimal_gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "LOW" })
         );
 
         let mut carbon_default_gc = json!({});
