@@ -219,12 +219,12 @@ pub static SESSION_ID: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().
 
 /// Antigravity 官方语言服务枢纽 (Antigravity Hub) 版本号
 /// 对应官方出站 User-Agent: antigravity/hub/{OFFICIAL_HUB_VERSION}
-/// 2026-11-25 官方实抓版本与 CL（实抓自官方最新客户端，出站平台段与之一致）
-pub const OFFICIAL_HUB_VERSION: &str = "2.34.0";
+/// 2026-12-05 官方实抓版本与 CL（实抓自官方最新客户端，出站平台段与之一致）
+pub const OFFICIAL_HUB_VERSION: &str = "2.38.0";
 
 /// Antigravity 官方内部代码仓库 (Google Piper Monorepo) 变更集编号 (Changelist Number / CL)
 /// 官方每一个正式版本发布均对应确定的构建提交点，全球正版客户端保持统一，切勿随机变动
-pub const OFFICIAL_HUB_CL: &str = "1026637980";
+pub const OFFICIAL_HUB_CL: &str = "1035709027";
 
 /// Returns the official Antigravity Hub User-Agent matching the upstream egress signature:
 /// format: "antigravity/hub/{OFFICIAL_HUB_VERSION} (aidev_client; os_type={os}; arch={arch}; cl={OFFICIAL_HUB_CL})"
@@ -243,8 +243,30 @@ pub static USER_AGENT: LazyLock<String> = LazyLock::new(build_official_upstream_
 ///
 /// 启动阶段**不做**远程版本跟随（版本与 CL 必须成对人工校准）；
 /// `/releases` 探测只驱动前端启动提示，出站指纹仍以下方的稳态基线为准。
+///
+/// 若配置了 `proxy.user_agent_override`，所有出站调用（推理 / 配额 / 项目解析 / 封禁探针）
+/// 必须统一使用同一个覆写值：同一账号在同一出口 IP 上出现两套 UA（例如推理走 `cli/1.5.x`、
+/// 查额度仍走 `hub/2.x`）本身就是异常特征。
 pub fn current_egress_user_agent() -> String {
-    crate::modules::hub_version::get_current_hub_user_agent()
+    let override_ua = EGRESS_USER_AGENT_OVERRIDE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    match override_ua {
+        Some(ua) if !ua.trim().is_empty() => sanitize_egress_user_agent(&ua),
+        _ => crate::modules::hub_version::get_current_hub_user_agent(),
+    }
+}
+
+/// 全局出站 User-Agent 覆写（由 `UpstreamClient::set_user_agent_override` 同步写入）
+static EGRESS_USER_AGENT_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// 同步全局出站 User-Agent 覆写；`None` / 空串恢复为 Hub 指纹基线。
+pub fn set_egress_user_agent_override(ua: Option<String>) {
+    let normalized = ua.filter(|s| !s.trim().is_empty());
+    *EGRESS_USER_AGENT_OVERRIDE
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = normalized;
 }
 
 /// Sanitizes a custom User-Agent string for upstream egress requests.
@@ -265,7 +287,10 @@ pub fn sanitize_egress_user_agent(custom_ua: &str) -> String {
         return USER_AGENT.clone();
     }
 
-    if trimmed.starts_with("antigravity/hub/") {
+    // Official Hub / CLI fingerprints carry their own product version line
+    // (`hub/2.x`, `cli/1.5.x`) that is unrelated to the legacy desktop 4.3.0 floor.
+    // Clamping them would forge a non-existent `cli/4.3.0` fingerprint.
+    if trimmed.starts_with("antigravity/hub/") || trimmed.starts_with("antigravity/cli/") {
         return trimmed.to_string();
     }
 
@@ -379,11 +404,11 @@ mod tests {
     #[test]
     fn test_official_hub_version_baseline() {
         assert!(
-            compare_semver(OFFICIAL_HUB_VERSION, "2.33.0") > std::cmp::Ordering::Equal,
-            "OFFICIAL_HUB_VERSION must be >= 2.34.0 to satisfy upstream Google Hub baseline"
+            compare_semver(OFFICIAL_HUB_VERSION, "2.34.0") > std::cmp::Ordering::Equal,
+            "OFFICIAL_HUB_VERSION must be >= 2.38.0 to satisfy upstream Google Hub baseline"
         );
-        assert_eq!(OFFICIAL_HUB_VERSION, "2.34.0");
-        assert_eq!(OFFICIAL_HUB_CL, "1026637980");
+        assert_eq!(OFFICIAL_HUB_VERSION, "2.38.0");
+        assert_eq!(OFFICIAL_HUB_CL, "1035709027");
     }
 
     #[test]
@@ -485,5 +510,36 @@ mod tests {
             sanitize_egress_user_agent("antigravity"),
             format!("antigravity/{} darwin/arm64", KNOWN_STABLE_VERSION)
         );
+
+        // 8. Official CLI fingerprint keeps its own `cli/1.5.x` version line verbatim
+        let official_cli = "antigravity/cli/1.5.24 (aidev_client; os_type=darwin; arch=arm64; cl=1035940972; auth_method=consumer)";
+        assert_eq!(sanitize_egress_user_agent(official_cli), official_cli);
+    }
+
+    #[test]
+    fn test_egress_user_agent_override_sync_and_reset() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_egress_user_agent_override(None);
+            }
+        }
+        let _guard = ResetGuard;
+        set_egress_user_agent_override(None);
+
+        let baseline = crate::modules::hub_version::get_current_hub_user_agent();
+        let cli_ua = "antigravity/cli/1.5.24 (aidev_client; os_type=darwin; arch=arm64; cl=1035940972; auth_method=consumer)";
+
+        set_egress_user_agent_override(Some(cli_ua.to_string()));
+        assert_eq!(current_egress_user_agent(), cli_ua);
+
+        set_egress_user_agent_override(Some("   ".to_string()));
+        assert_eq!(current_egress_user_agent(), baseline);
+
+        set_egress_user_agent_override(Some(cli_ua.to_string()));
+        assert_eq!(current_egress_user_agent(), cli_ua);
+
+        set_egress_user_agent_override(None);
+        assert_eq!(current_egress_user_agent(), baseline);
     }
 }

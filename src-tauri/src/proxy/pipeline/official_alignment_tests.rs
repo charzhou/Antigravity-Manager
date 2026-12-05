@@ -227,9 +227,11 @@ mod tests {
         let labels = req.get("labels").unwrap();
         // requestId 结尾是 /3 -> 上一步已完成索引 last_step_index 动态计算为 "2"
         assert_eq!(labels["last_step_index"], "2");
+        // 官方 CLI 实抓：request_id 后缀为已完成模型轮次数（与 last_step_index 独立计数），
+        // 此处 contents 中仅有 1 个 model 轮次 -> "-1"
         assert_eq!(
             labels["request_id"],
-            "fc1f7a63-4efd-47dc-b800-1edad55edb1d-2"
+            "fc1f7a63-4efd-47dc-b800-1edad55edb1d-1"
         );
     }
 
@@ -1389,8 +1391,9 @@ mod tests {
         assert!(rewritten.contains("**Manual takeover takes priority.**"));
         assert!(rewritten.contains("One-time code entry alone does not require takeover."));
         assert!(rewritten.contains("Never emit any standalone status or progress marker message"));
+        // 函数声明合并为单个 functionDeclarations 对象（对齐官方 CLI 实抓）
         assert_eq!(
-            req["tools"][1]["functionDeclarations"][0]["description"],
+            req["tools"][0]["functionDeclarations"][1]["description"],
             "Read a local file."
         );
 

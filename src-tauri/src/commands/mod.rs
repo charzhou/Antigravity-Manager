@@ -664,6 +664,7 @@ pub async fn save_config(
         config.proxy.hub_cl.as_deref(),
         config.proxy.hub_platform.as_deref(),
     );
+    crate::constants::set_egress_user_agent_override(config.proxy.user_agent_override.clone());
     crate::proxy::update_thinking_budget_config(config.proxy.thinking_budget.clone());
     crate::proxy::update_global_system_prompt_config(config.proxy.global_system_prompt.clone());
     crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(

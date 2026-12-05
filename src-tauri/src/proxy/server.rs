@@ -632,10 +632,8 @@ impl AxumServer {
                     Some(upstream_proxy.clone()),
                     Some(proxy_pool_manager.clone()),
                 ));
-                // 初始化 User-Agent 覆盖
-                if user_agent_override.is_some() {
-                    u.set_user_agent_override(user_agent_override).await;
-                }
+                // 初始化 User-Agent 覆盖（无条件同步，确保清空为 None 后重启代理不会残留旧全局覆写）
+                u.set_user_agent_override(user_agent_override).await;
                 u
             },
             monitor: monitor.clone(),

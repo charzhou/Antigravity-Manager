@@ -314,21 +314,18 @@ pub async fn probe_account_ban(
     last_outcome
 }
 
-/// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
+/// Get shared HTTP Client (15s timeout) with the same Chrome TLS/JA3 emulation as the
+/// main inference path.
+///
+/// Invariant: every request to `cloudcode-pa` (`loadCodeAssist` / `fetchAvailableModels` /
+/// `retrieveUserQuotaSummary` / ban probe) must share one TLS fingerprint with
+/// `streamGenerateContent`. Mixing a native TLS stack for control-plane calls with an
+/// emulated stack for inference on the same account + egress IP is a cheap anomaly signal.
 async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_client(account_id, 15).await
     } else {
         crate::utils::http::get_client()
-    }
-}
-
-/// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)
-async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
-    if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
-        pool.get_effective_standard_client(account_id, 15).await
-    } else {
-        crate::utils::http::get_standard_client()
     }
 }
 
@@ -355,7 +352,7 @@ async fn fetch_project_id(
     email: &str,
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let client = create_standard_client(account_id).await;
+    let client = create_chrome_client(account_id).await;
     let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
     let health_tracker = get_quota_endpoint_health();
     let candidate_endpoints =
@@ -528,7 +525,7 @@ pub async fn fetch_quota_with_cache(
 
     // We keep project_id to store in the DB, but we NO LONGER force inject it into payload if it's absent
 
-    let client = create_standard_client(account_id).await;
+    let client = create_chrome_client(account_id).await;
     let payload = if let Some(ref pid) = project_id {
         json!({ "project": pid })
     } else {
@@ -1221,7 +1218,7 @@ async fn fetch_quota_summary(
     project_id: Option<&str>,
     account_id: Option<&str>,
 ) -> QuotaSummaryOutcome {
-    let client = create_standard_client(account_id).await;
+    let client = create_chrome_client(account_id).await;
     let payload = if let Some(pid) = project_id {
         json!({ "project": pid })
     } else {

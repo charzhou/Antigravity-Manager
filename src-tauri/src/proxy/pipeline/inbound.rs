@@ -2980,6 +2980,41 @@ impl InboundThinkingPipeline {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// 官方客户端从不下发 toolConfig；仅「与上游默认等价」的配置可安全剥离：
+    /// `functionCallingConfig.mode` 为 `AUTO` / `VALIDATED` 且未限定 `allowedFunctionNames`，
+    /// 且不含其它配置项。`ANY` / `NONE` / 指定函数等强制语义必须完整保留。
+    fn is_default_tool_config(tc: &Value) -> bool {
+        let Some(obj) = tc.as_object() else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
+        }
+        let Some(fcc) = obj
+            .get("functionCallingConfig")
+            .or_else(|| obj.get("function_calling_config"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        for (k, v) in fcc {
+            match k.as_str() {
+                "mode" => {}
+                "allowedFunctionNames" | "allowed_function_names" => {
+                    let is_empty_or_null =
+                        v.is_null() || v.as_array().is_some_and(|a| a.is_empty());
+                    if !is_empty_or_null {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        fcc.get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("AUTO") || m.eq_ignore_ascii_case("VALIDATED"))
+    }
+
     const SINGLE_CHANNEL_TURN_RULE: &'static str = "Any response without a tool call immediately ends your turn and returns control to the user, because there is no separate message channel for sending a standalone intermediate message and continuing afterward. Even if a tool instruction asks for a standalone status, progress, or completion message before another tool or final reply, never end a turn with only that marker or transitional text: include your next tool call or your complete final answer in the same response, or omit the standalone marker if needed.";
 
     /// Gemini v1internal exposes a single output channel where any text-only stop
@@ -3372,7 +3407,7 @@ impl InboundThinkingPipeline {
     /// 对齐官方标准:
     /// 1. contents: 强行复位至最首位
     /// 2. systemInstruction: 统一为 { role: "user", parts: [...] }
-    /// 3. tools: 拆解为单函数独立对象 [ { functionDeclarations: [single_decl] } ]，保持客户端原序
+    /// 3. tools: 合并为单个 [ { functionDeclarations: [decl...] } ]（对齐官方 CLI 实抓），保持客户端原序
     /// 4. labels: 官方模型标签，对齐 Claude 与 Gemini 家族的专属特征 (model_enum, used_claude, used_claude_conservative, used_non_gemini_model)
     /// 5. generationConfig: 吸收根节点 thinkingConfig，按模型设置 maxOutputTokens (Claude: 64000, Gemini: 65536)，保留既有思考预算
     /// 6. sessionId: 会话标识
@@ -3483,10 +3518,11 @@ impl InboundThinkingPipeline {
             None
         };
 
-        // 3. tools: 规范化 parameters，拆成单函数独立对象，保持客户端声明顺序
+        // 3. tools: 规范化 parameters，全部函数声明合并为单个 functionDeclarations 对象（对齐官方），保持声明顺序
         let mut canonical_tools = if let Some(tools) = req_obj.remove("tools") {
             if let Some(tools_arr) = tools.as_array() {
                 let mut expanded_tools: Vec<Value> = Vec::new();
+                let mut func_bucket_idx: Option<usize> = None;
 
                 for tool in tools_arr {
                     if let Some(obj) = tool.as_object() {
@@ -3531,9 +3567,25 @@ impl InboundThinkingPipeline {
                                         }
                                     }
 
-                                    expanded_tools.push(json!({
-                                        "functionDeclarations": [Value::Object(decl_obj)]
-                                    }));
+                                    // 官方 CLI 实抓：全部函数声明合并在**同一个**
+                                    // `{ functionDeclarations: [...] }` 对象中（tools.len() == 1）。
+                                    // 拆成 N 个单函数对象是网关独有的拓扑特征。
+                                    match func_bucket_idx {
+                                        Some(idx) => {
+                                            if let Some(arr) = expanded_tools[idx]
+                                                .get_mut("functionDeclarations")
+                                                .and_then(Value::as_array_mut)
+                                            {
+                                                arr.push(Value::Object(decl_obj));
+                                            }
+                                        }
+                                        None => {
+                                            func_bucket_idx = Some(expanded_tools.len());
+                                            expanded_tools.push(json!({
+                                                "functionDeclarations": [Value::Object(decl_obj)]
+                                            }));
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -3570,7 +3622,8 @@ impl InboundThinkingPipeline {
                 } else {
                     false
                 }
-            });
+            })
+            .filter(|v| !Self::is_default_tool_config(v));
 
         // 4. labels 提取保留与官方模型家族严密对齐:
         let mut canonical_labels = req_obj.remove("labels");
@@ -3579,6 +3632,16 @@ impl InboundThinkingPipeline {
             .as_ref()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+
+        // 已完成的模型轮次数（官方 labels.request_id 后缀：首轮 -0，第二轮 -1 ...）
+        let model_turns = canonical_contents
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.get("role").and_then(|r| r.as_str()) == Some("model"))
+                    .count()
+            })
+            .unwrap_or(0);
 
         let step_idx_str = labels_map
             .get("last_step_index")
@@ -3595,15 +3658,7 @@ impl InboundThinkingPipeline {
                         }
                     }
                 }
-                // 2. 备用从 contents 历史对话中计算已完成的模型轮次数 (每轮 model 即为一个已完成 step)
-                let model_turns = canonical_contents
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|c| c.get("role").and_then(|r| r.as_str()) == Some("model"))
-                            .count()
-                    })
-                    .unwrap_or(0);
+                // 2. 备用从 contents 历史对话中计算已完成的模型轮次数
                 model_turns.to_string()
             });
 
@@ -3618,15 +3673,52 @@ impl InboundThinkingPipeline {
                 )
             });
 
+        // 官方 CLI 实抓：request_id = <trajectory_id>-<已完成模型轮次>，三轮依次为 -0 / -1 / -2，
+        // 与 last_step_index (1 / 3 / 5) 是两套独立计数，不能混用。
         let req_id_in_labels = labels_map
             .get("request_id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("{}-{}", traj_id, step_idx_str));
+            .unwrap_or_else(|| format!("{}-{}", traj_id, model_turns));
 
         labels_map.insert("last_step_index".to_string(), json!(step_idx_str));
         labels_map.insert("request_id".to_string(), json!(req_id_in_labels));
         labels_map.insert("trajectory_id".to_string(), json!(traj_id));
+
+        // cascade_id / root_cascade_id：与顶层 requestId 第 2 段同源（官方实抓三者恒等）
+        if !labels_map.contains_key("cascade_id") {
+            let cascade = top_request_id.and_then(|rid| {
+                let parts: Vec<&str> = rid.split('/').collect();
+                (parts.len() >= 5 && uuid::Uuid::parse_str(parts[1]).is_ok())
+                    .then(|| parts[1].to_string())
+            });
+            if let Some(cascade) = cascade {
+                labels_map.insert("cascade_id".to_string(), json!(cascade));
+                labels_map
+                    .entry("root_cascade_id".to_string())
+                    .or_insert_with(|| json!(cascade));
+            }
+        }
+
+        // last_execution_id：官方从第二轮起携带（上一轮模型执行的 ID），首轮不带。
+        // 由 (trajectory, 轮次) 确定性派生，保证同一轮次重试时稳定。
+        if model_turns > 0 && !labels_map.contains_key("last_execution_id") {
+            let exec_id = crate::proxy::mappers::common_utils::derive_session_uuid(
+                "execution",
+                &format!("{}|{}", traj_id, model_turns),
+            );
+            labels_map.insert("last_execution_id".to_string(), json!(exec_id.to_string()));
+        }
+
+        // trajectory_source：仅在出站指纹为官方 CLI 时声明 CLI 来源，避免与 Hub UA 自相矛盾
+        if !labels_map.contains_key("trajectory_source")
+            && crate::constants::current_egress_user_agent().starts_with("antigravity/cli/")
+        {
+            labels_map.insert(
+                "trajectory_source".to_string(),
+                json!("CORTEX_TRAJECTORY_SOURCE_CLI"),
+            );
+        }
 
         // 动态根据用户请求的目标模型 ID 从官方模型结构体中提取模型代号与元数据
         let official_model = crate::models::OfficialModelCatalog::get(target_model)
@@ -3658,22 +3750,11 @@ impl InboundThinkingPipeline {
             json!(if is_non_gemini { "true" } else { "false" }),
         );
 
-        // 按照官方标准排布 labels 键序 (字母顺序)
+        // 官方 labels 键序为全量字母序（cascade_id, last_execution_id, last_step_index, ...）
+        let mut sorted: Vec<(String, Value)> = labels_map.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ordered_labels = serde_json::Map::new();
-        for key in &[
-            "last_step_index",
-            "model_enum",
-            "request_id",
-            "trajectory_id",
-            "used_claude",
-            "used_claude_conservative",
-            "used_non_gemini_model",
-        ] {
-            if let Some(val) = labels_map.remove(*key) {
-                ordered_labels.insert((*key).to_string(), val);
-            }
-        }
-        for (k, v) in labels_map {
+        for (k, v) in sorted {
             ordered_labels.insert(k, v);
         }
         canonical_labels = Some(Value::Object(ordered_labels));
@@ -6715,21 +6796,170 @@ mod tests {
         );
 
         let tools = request["tools"].as_array().expect("tools must be array");
-        assert_eq!(tools.len(), 3, "工具数量必须保持一致");
-        assert!(
-            tools[0].get("functionDeclarations").is_some(),
-            "首位必须为 func_a"
+        assert_eq!(
+            tools.len(),
+            2,
+            "函数声明合并为单个对象（对齐官方），非函数工具保持独立"
         );
         assert_eq!(tools[0]["functionDeclarations"][0]["name"], "func_a");
+        assert_eq!(
+            tools[0]["functionDeclarations"][1]["name"], "func_b",
+            "函数声明在合并桶内保持客户端原序"
+        );
         assert!(
             tools[1].get("googleSearch").is_some(),
-            "中间必须为 googleSearch，顺序不可颠倒"
+            "非函数工具保持在函数桶之后的相对位置"
+        );
+    }
+
+    /// 官方 CLI 实抓：22 个工具全部位于 tools[0].functionDeclarations，tools.len() == 1。
+    #[test]
+    fn test_function_declarations_packed_into_single_tool_object() {
+        let mut request = json!({
+            "contents": [{ "role": "user", "parts": [{"text": "hi"}] }],
+            "tools": [
+                { "functionDeclarations": [ { "name": "read_file" }, { "name": "run_command" } ] },
+                { "functionDeclarations": [ { "name": "edit_file" } ] }
+            ]
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-2.5-flash",
+            None,
+        );
+        let tools = request["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        let names: Vec<&str> = tools[0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["read_file", "run_command", "edit_file"]);
+    }
+
+    /// 与上游默认等价的 toolConfig（AUTO / VALIDATED）剥离；强制语义保留。
+    #[test]
+    fn test_default_tool_config_stripped_forced_kept() {
+        for (mode, kept) in [
+            ("AUTO", false),
+            ("VALIDATED", false),
+            ("ANY", true),
+            ("NONE", true),
+        ] {
+            let mut request = json!({
+                "contents": [{ "role": "user", "parts": [{"text": "hi"}] }],
+                "tools": [ { "functionDeclarations": [ { "name": "f" } ] } ],
+                "toolConfig": { "functionCallingConfig": { "mode": mode } }
+            });
+            InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+                &mut request,
+                "gemini-2.5-flash",
+                None,
+            );
+            assert_eq!(request.get("toolConfig").is_some(), kept, "mode={mode}");
+        }
+        let mut request = json!({
+            "contents": [{ "role": "user", "parts": [{"text": "hi"}] }],
+            "tools": [ { "functionDeclarations": [ { "name": "f" } ] } ],
+            "toolConfig": { "functionCallingConfig": { "mode": "AUTO", "allowedFunctionNames": ["f"] } }
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-2.5-flash",
+            None,
+        );
+        assert!(request.get("toolConfig").is_some(), "限定函数名必须保留");
+
+        for fcc in [
+            json!({ "mode": "AUTO", "allowedFunctionNames": [] }),
+            json!({ "mode": "AUTO", "allowed_function_names": null }),
+        ] {
+            let mut request = json!({
+                "contents": [{ "role": "user", "parts": [{"text": "hi"}] }],
+                "tools": [ { "functionDeclarations": [ { "name": "f" } ] } ],
+                "toolConfig": { "functionCallingConfig": fcc }
+            });
+            InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+                &mut request,
+                "gemini-2.5-flash",
+                None,
+            );
+            assert!(
+                request.get("toolConfig").is_none(),
+                "空或 null 的 allowedFunctionNames 与默认等价，应剥离"
+            );
+        }
+
+        let mut request = json!({
+            "contents": [{ "role": "user", "parts": [{"text": "hi"}] }],
+            "tools": [ { "functionDeclarations": [ { "name": "f" } ] } ],
+            "toolConfig": { "functionCallingConfig": { "mode": "AUTO", "extraOption": true } }
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-2.5-flash",
+            None,
         );
         assert!(
-            tools[2].get("functionDeclarations").is_some(),
-            "末位必须为 func_b"
+            request.get("toolConfig").is_some(),
+            "包含额外未知字段的 toolConfig 必须保留"
         );
-        assert_eq!(tools[2]["functionDeclarations"][0]["name"], "func_b");
+    }
+
+    /// labels 与 requestId 同源且对齐官方 CLI 实抓的计数语义。
+    #[test]
+    fn test_labels_align_official_cli_trajectory_semantics() {
+        let build = |contents: Value| {
+            let mut body = json!({
+                "project": "aicode-consumers",
+                "model": "gemini-3.1-pro-high",
+                "request": { "sessionId": "sess-labels-0001", "contents": contents }
+            });
+            InboundThinkingPipeline::align_official_envelope(&mut body);
+            body
+        };
+        let turn1 = build(json!([{ "role": "user", "parts": [{"text": "a"}] }]));
+        let turn2 = build(json!([
+            { "role": "user", "parts": [{"text": "a"}] },
+            { "role": "model", "parts": [{"text": "b"}] },
+            { "role": "user", "parts": [{"text": "c"}] }
+        ]));
+        let rid1: Vec<String> = turn1["requestId"]
+            .as_str()
+            .unwrap()
+            .split('/')
+            .map(String::from)
+            .collect();
+        let rid2: Vec<String> = turn2["requestId"]
+            .as_str()
+            .unwrap()
+            .split('/')
+            .map(String::from)
+            .collect();
+        let l1 = &turn1["request"]["labels"];
+        let l2 = &turn2["request"]["labels"];
+
+        assert_eq!(rid1[1], rid2[1], "cascade 段跨轮稳定");
+        assert_eq!(rid1[3], rid2[3], "trajectory 段跨轮稳定");
+        assert_eq!(l1["cascade_id"], json!(rid1[1]));
+        assert_eq!(l1["root_cascade_id"], json!(rid1[1]));
+        assert_eq!(l1["trajectory_id"], json!(rid1[3]));
+        assert_eq!(l1["request_id"], json!(format!("{}-0", rid1[3])));
+        assert_eq!(l2["request_id"], json!(format!("{}-1", rid2[3])));
+        assert!(
+            l1.get("last_execution_id").is_none(),
+            "首轮不带 last_execution_id"
+        );
+        assert!(
+            l2.get("last_execution_id").is_some(),
+            "第二轮起携带 last_execution_id"
+        );
+
+        let keys: Vec<&String> = l2.as_object().unwrap().keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "labels 键序为全量字母序");
     }
 
     #[test]
@@ -7160,7 +7390,10 @@ mod tests {
             None,
         );
 
-        assert!(inner_req.get("toolConfig").is_some());
+        assert!(
+            inner_req.get("toolConfig").is_none(),
+            "AUTO 与上游默认等价，按官方报文剥离"
+        );
         let gc = inner_req.get("generationConfig").expect("generationConfig");
         assert!(
             gc.get("thinkingConfig").is_some(),

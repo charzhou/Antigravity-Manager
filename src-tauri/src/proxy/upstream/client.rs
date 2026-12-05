@@ -1035,8 +1035,7 @@ impl UpstreamClient {
 
         let timeout_cfg = crate::proxy::get_upload_timeout_config();
         let connect_secs = timeout_cfg.connect_secs.clamp(3, 120);
-        let mut builder = Client::builder()
-            .emulation(rquest_util::Emulation::Chrome123)
+        let mut builder = crate::utils::http::apply_google_egress_emulation(Client::builder())
             // Connection settings (优化连接复用，减少建立开销)
             // [FIX #3763] 建连仅涉及 TCP/TLS 握手，默认 10s，兼顾跨国网络抖动与快速识别死端点
             .connect_timeout(Duration::from_secs(connect_secs))
@@ -1132,8 +1131,11 @@ impl UpstreamClient {
     /// Set dynamic User-Agent override
     pub async fn set_user_agent_override(&self, ua: Option<String>) {
         let mut lock = self.user_agent_override.write().await;
-        *lock = ua;
+        *lock = ua.clone();
         tracing::debug!("UpstreamClient User-Agent override updated: {:?}", lock);
+        drop(lock);
+        // 控制面（配额 / 项目解析 / 封禁探针）读取全局出站 UA，必须与推理主链路保持一致
+        crate::constants::set_egress_user_agent_override(ua);
     }
 
     /// Get current raw User-Agent override string if set
@@ -2674,6 +2676,14 @@ impl UpstreamClient {
     ) -> Result<Value, String> {
         Self::finalize_request_body(method, &mut body);
         let (client, _proxy_in_flight_guard) = self.try_acquire_client_lease(account_id).await?;
+        let ua_header =
+            header::HeaderValue::from_str(&self.get_user_agent().await).unwrap_or_else(|e| {
+                tracing::warn!("Invalid User-Agent header value, using fallback: {}", e);
+                header::HeaderValue::from_str(
+                    crate::constants::current_egress_user_agent().as_str(),
+                )
+                .unwrap_or_else(|_| header::HeaderValue::from_static("antigravity"))
+            });
         let mut last_error = String::new();
 
         let candidate_endpoints = self
@@ -2687,6 +2697,7 @@ impl UpstreamClient {
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", access_token))
                 .header("Content-Type", "application/json")
+                .header(header::USER_AGENT, ua_header.clone())
                 .timeout(Duration::from_secs(timeout_secs))
                 .json(&body)
                 .send()

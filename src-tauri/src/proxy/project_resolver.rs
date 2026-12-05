@@ -36,7 +36,7 @@ pub async fn fetch_project_id_with_options(
 
     let (client, strict_proxy_label) = if let Some(opts) = proxy_options {
         let resolved =
-            crate::proxy::proxy_pool::resolve_client_for_add_account(opts, false, 15).await?;
+            crate::proxy::proxy_pool::resolve_client_for_add_account(opts, true, 15).await?;
         (
             resolved.client,
             if resolved.strict {
@@ -47,12 +47,12 @@ pub async fn fetch_project_id_with_options(
         )
     } else if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         (
-            pool.try_get_effective_standard_client(account_id, 15)
-                .await?,
+            // 与推理主链路共用同一 TLS 指纹（cloudcode-pa 控制面不得使用另一套原生 TLS 栈）
+            pool.try_get_effective_client(account_id, 15).await?,
             None,
         )
     } else {
-        (crate::utils::http::get_standard_client(), None)
+        (crate::utils::http::get_client(), None)
     };
     let health_tracker = crate::proxy::upstream::client::get_global_endpoint_health();
     let ordered_endpoints = health_tracker.get_ordered_endpoints(&LOAD_PROJECT_ENDPOINTS);

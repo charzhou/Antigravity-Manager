@@ -125,7 +125,7 @@ fn build_rquest_client_builder(emulated: bool, timeout_secs: u64) -> rquest::Cli
         .pool_idle_timeout(Duration::from_secs(45))
         .timeout(Duration::from_secs(timeout_secs));
     if emulated {
-        builder.emulation(Emulation::Chrome123)
+        crate::utils::http::apply_google_egress_emulation(builder)
     } else {
         builder
     }

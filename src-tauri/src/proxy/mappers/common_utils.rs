@@ -173,7 +173,7 @@ pub fn resolve_request_config(
     // 检测是否有联网工具定义 (内置功能调用)
     let has_networking_tool = detects_networking_tool(tools);
     // 检测是否包含非联网工具 (如 MCP 本地工具)
-    let _has_non_networking = contains_non_networking_tool(tools);
+    let has_non_networking = contains_non_networking_tool(tools);
 
     // Strip -online suffix from original model if present (to detect networking intent)
     let is_online_suffix = original_model.ends_with("-online") || mapped_model.ends_with("-online");
@@ -206,7 +206,11 @@ pub fn resolve_request_config(
     // Determine if we should enable networking
     // [FIX] 禁用基于模型的自动联网逻辑，防止图像请求被联网搜索结果覆盖。
     // 仅在用户显式请求联网时启用：1) -online 后缀 2) 携带联网工具定义
-    let enable_networking = is_online_suffix || has_networking_tool;
+    // 只有「纯搜索工具集」才视为联网意图：Agent 客户端常自带一个名为 `web_search` 的普通
+    // 本地函数（与 read/bash/edit 并列），这类混合工具集在各适配器中仍作为 functionDeclarations
+    // 下发（见 claude/request.rs `search_only`），若此处仍判为联网，会把整条 Agent 会话的
+    // requestType 改写成 `web_search` 并绕过 `request_type_mode`，与官方 Agent 流量不一致。
+    let enable_networking = is_online_suffix || (has_networking_tool && !has_non_networking);
 
     // The final model to send upstream should be the MAPPED model,
     // but if searching, we MUST ensure the model name is one the backend associates with search.
@@ -929,13 +933,31 @@ mod tests {
     #[test]
     fn test_official_request_id_stable_conversation_unique_overall() {
         let a = build_official_request_id("sess-aaaabbbbccccdddd", 3);
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let b = build_official_request_id("sess-aaaabbbbccccdddd", 3);
         assert_eq!(
             a.split('/').nth(1),
             b.split('/').nth(1),
-            "同一 session 的会话段必须稳定"
+            "同一 session 的 cascade 段必须稳定"
         );
-        assert_ne!(a, b, "整体 requestId 必须每次唯一（幂等隔离）");
+        assert_eq!(
+            a.split('/').nth(3),
+            b.split('/').nth(3),
+            "同一 session 的 trajectory 段必须稳定（对齐官方 CLI 实抓）"
+        );
+        assert_ne!(
+            a.split('/').nth(1),
+            a.split('/').nth(3),
+            "cascade 与 trajectory 必须是两个不同 UUID"
+        );
+        for seg in [a.split('/').nth(1).unwrap(), a.split('/').nth(3).unwrap()] {
+            assert!(
+                uuid::Uuid::parse_str(seg).is_ok(),
+                "段必须为标准 UUID: {seg}"
+            );
+            assert_eq!(seg.len(), 36);
+        }
+        assert_ne!(a, b, "整体 requestId 必须每次唯一（unixMs 幂等隔离）");
         assert_eq!(
             a.split('/').count(),
             5,
@@ -983,6 +1005,43 @@ mod tests {
             resolve_request_config("gpt-4o", "gemini-2.5-flash", &None, None, None, None, None);
         assert_eq!(config.request_type, "agent");
         assert!(!config.inject_google_search);
+    }
+
+    /// Agent 客户端自带的同名 `web_search` 普通函数与 read/bash 并列时，不得把整条会话
+    /// 改写为联网模式；仅纯搜索工具集才触发联网。
+    #[test]
+    fn test_mixed_tools_with_web_search_function_stay_agent() {
+        let mixed = Some(vec![json!({
+            "functionDeclarations": [
+                { "name": "read", "parameters": {} },
+                { "name": "web_search", "parameters": {} }
+            ]
+        })]);
+        let cfg = resolve_request_config(
+            "gemini-4-neon",
+            "gemini-4-neon-medium",
+            &mixed,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_ne!(cfg.request_type, "web_search");
+        assert!(!cfg.inject_google_search);
+
+        let search_only = Some(vec![
+            json!({ "functionDeclarations": [ { "name": "web_search" } ] }),
+        ]);
+        let cfg = resolve_request_config(
+            "gemini-4-neon",
+            "gemini-4-neon-medium",
+            &search_only,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(cfg.request_type, "web_search");
     }
 
     #[test]
@@ -2445,47 +2504,51 @@ pub fn resolve_official_fingerprint(
     }
 }
 
-/// 构造官方形态的 requestId：`agent/{conversationId}/{unixMs}/{trajectoryId}/{step}`。
+/// 构造官方形态的 requestId：`agent/{cascadeId}/{unixMs}/{trajectoryId}/{step}`。
 ///
-/// 官方样本（3 份报文逐字核对），例如：
+/// 官方 Antigravity CLI 1.5.24 实抓（同一会话连续 3 轮）：
 ///
 /// ```text
-/// agent/a89a2006-72b4-470d-8282-3f1e4c88dc29/1790410048596/d3a2e3d2-21f9-411b-967f-53811898c2cd/14
+/// agent/18a8bd43-7d6c-48f7-9b73-d0daa878ea65/1796435800628/26a9c50b-a8b1-47a6-b5a8-4fcdaba52205/2
+/// agent/18a8bd43-7d6c-48f7-9b73-d0daa878ea65/1796435806346/26a9c50b-a8b1-47a6-b5a8-4fcdaba52205/4
+/// agent/18a8bd43-7d6c-48f7-9b73-d0daa878ea65/1796435817742/26a9c50b-a8b1-47a6-b5a8-4fcdaba52205/6
 /// ```
 ///
-/// **第 2 段 `unixMs` 每次请求都不同 → 天然的幂等隔离**，避免重试命中上一次的
-/// 429 / 旧缓存。历史缺陷：Claude 路径曾用 `agent/antigravity/{session[:8]}/{count}`，
-/// **不含时间戳** —— 同一会话同一轮次重试会拿到完全相同的 ID。
+/// 行为契约（不可回退）：
+/// - 第 2 段 cascadeId、第 4 段 trajectoryId 均为**标准 UUID**，且在同一会话内**全程固定**；
+///   `labels.cascade_id` / `labels.root_cascade_id` / `labels.trajectory_id` 由此同源解析。
+///   历史实现每请求随机生成 8 位 hex 轨迹段，导致 `last_step_index` 递增而 `trajectory_id`
+///   每轮变化，这是官方客户端不可能产生的矛盾结构。
+/// - 第 3 段 `unixMs` 每次请求都不同，承担幂等隔离（重试不会命中上一次的 429 / 旧缓存）。
+/// - 两个 UUID 由 `session_id` **单向哈希派生**：不泄露网关内部 session 原文；
+///   不同会话（主 / 子 agent 并发）派生值不同，隔离性保持。
+/// - `session_id` 为空时退化为随机 UUID。
 ///
 /// **三适配器必须共用本函数** —— 否则同一对话经不同入口会产出不同 ID 形态。
-///
-/// ## 与 `session_id` 的关系（重要）
-///
-/// 本函数**只读 `session_id`，绝不写它**，也**不影响**它的唯一性：
-/// 防主子 agent 并发串话的机制是 `thinking_store::SessionScope`：
-/// 思维库、签名缓存和上游 `sessionId` 走带内容锚点的 `store_key`；
-/// 账号粘性只走 `affinity_key`（有稳定会话身份时不含锚点）。
-/// 出站 requestId 与这两条键是独立通路（全仓无任何代码从 requestId 反推 session）。
-///
-/// 会话段使用 `session_id` 的**单向哈希派生**而非原文：
-/// - 同一会话稳定（贴近官方 conversationId 语义）；
-/// - 不把网关内部 blended session_id 的原文暴露给上游；
-/// - 不同 agent / 会话的 session_id 不同 → 派生值不同，隔离性保持。
 pub fn build_official_request_id(session_id: &str, step: u64) -> String {
     let ts = chrono::Utc::now().timestamp_millis();
     let sanitized = crate::proxy::thinking_store::sanitize_session_id(session_id);
-    let conversation = if sanitized.is_empty() {
-        uuid::Uuid::new_v4().to_string()
+    let (cascade, trajectory) = if sanitized.is_empty() {
+        (uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
     } else {
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        sha2::Digest::update(&mut hasher, sanitized.as_bytes());
-        let digest = sha2::Digest::finalize(hasher);
-        let hex = format!("{:x}", digest);
-        hex[..16].to_string()
+        (
+            derive_session_uuid("cascade", &sanitized),
+            derive_session_uuid("trajectory", &sanitized),
+        )
     };
-    // 轨迹段每请求唯一，与 unixMs 共同保证幂等隔离
-    let trajectory = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    format!("agent/{}/{}/{}/{}", conversation, ts, trajectory, step)
+    format!("agent/{}/{}/{}/{}", cascade, ts, trajectory, step)
+}
+
+/// 由会话标识确定性派生一个 v4 形态的 UUID（单向哈希，不可逆）。
+pub fn derive_session_uuid(namespace: &str, seed: &str) -> uuid::Uuid {
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, namespace.as_bytes());
+    sha2::Digest::update(&mut hasher, b"|");
+    sha2::Digest::update(&mut hasher, seed.as_bytes());
+    let digest = sha2::Digest::finalize(hasher);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
 /// [JEIKCODE SYNTHETIC USER REMINDER]

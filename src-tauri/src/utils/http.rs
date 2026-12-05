@@ -129,10 +129,38 @@ fn apply_upstream_proxy(builder: rquest::ClientBuilder, label: &str) -> rquest::
     builder
 }
 
+/// Google 上游出站的统一 TLS/HTTP2 仿真入口（所有 cloudcode-pa 调用必须共用）。
+///
+/// 行为契约（实测 rquest-util 2.2.1）：
+/// - `.emulation(Emulation::Chrome123)` 默认会把**浏览器导航头**写入 client 默认头：
+///   `sec-ch-ua*`、`upgrade-insecure-requests: 1`、`sec-fetch-dest: document`、
+///   `sec-fetch-mode: navigate`、`sec-fetch-site: none`、`accept: text/html,...`、
+///   `accept-language: en-US,...`。官方 Antigravity CLI / Hub 调用 `v1internal` 时
+///   **从不**携带这些头，带上它们等于在每个请求上声明「我是浏览器仿真网关」。
+/// - 因此必须 `skip_headers(true)`：仅保留 TLS / HTTP2 指纹仿真，不注入任何默认头。
+/// - `accept-encoding` 显式对齐官方实抓值 `gzip, deflate, br`（rquest 自动值为
+///   `gzip, br, zstd, deflate`，与官方不一致）。
+///
+/// 禁止在其它位置直接调用 `.emulation(Emulation::ChromeXXX)` 构建 Google 出站客户端。
+pub fn apply_google_egress_emulation(builder: rquest::ClientBuilder) -> rquest::ClientBuilder {
+    let option = rquest_util::EmulationOption::builder()
+        .emulation(Emulation::Chrome123)
+        .skip_headers(true)
+        .build();
+    let mut headers = rquest::header::HeaderMap::new();
+    headers.insert(
+        rquest::header::ACCEPT_ENCODING,
+        rquest::header::HeaderValue::from_static(GOOGLE_EGRESS_ACCEPT_ENCODING),
+    );
+    builder.emulation(option).default_headers(headers)
+}
+
+/// 官方 Antigravity CLI 实抓的 `Accept-Encoding` 值
+pub const GOOGLE_EGRESS_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+
 /// Base client creation logic with JA3 Emulation
 fn create_base_client(timeout_secs: u64) -> Client {
-    let builder = Client::builder()
-        .emulation(Emulation::Chrome123)
+    let builder = apply_google_egress_emulation(Client::builder())
         .connect_timeout(std::time::Duration::from_secs(5))
         .pool_idle_timeout(std::time::Duration::from_secs(45))
         .timeout(std::time::Duration::from_secs(timeout_secs));
@@ -158,6 +186,56 @@ fn create_standard_client(timeout_secs: u64) -> Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归门禁：Google 出站客户端不得携带任何浏览器导航默认头，
+    /// Accept-Encoding 必须与官方 CLI 实抓一致。
+    #[tokio::test]
+    async fn google_egress_client_sends_no_browser_navigation_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        });
+        let client = apply_google_egress_emulation(Client::builder())
+            .build()
+            .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client
+                .post(format!("http://{addr}/v1internal:streamGenerateContent"))
+                .header("content-type", "application/json")
+                .body("{}")
+                .send(),
+        )
+        .await;
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("server timeout")
+            .unwrap();
+        for leaked in [
+            "sec-ch-ua",
+            "sec-fetch-",
+            "upgrade-insecure-requests",
+            "accept-language",
+            "accept: text/html",
+        ] {
+            assert!(
+                !raw.contains(leaked),
+                "leaked browser header `{leaked}`:\n{raw}"
+            );
+        }
+        assert!(
+            raw.contains("accept-encoding: gzip, deflate, br\r\n"),
+            "accept-encoding must match official CLI:\n{raw}"
+        );
+    }
 
     fn emulated_15_key() -> ClientKey {
         ClientKey::new(15, true)
