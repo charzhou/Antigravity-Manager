@@ -39,7 +39,7 @@ export interface ProxyConfig {
     saved_user_agent?: string;
     hub_version?: string;
     hub_cl?: string;
-    hub_platform?: 'windows' | 'linux';
+    hub_platform?: 'windows' | 'linux' | 'macos';
     thinking_budget?: ThinkingBudgetConfig;
     global_system_prompt?: GlobalSystemPromptConfig;
     prompt_rewrite?: PromptRewriteConfig;
@@ -347,6 +347,8 @@ export interface ExperimentalConfig {
     payload_storage_mode?: 'simple' | 'full';
     request_type_mode?: 'agent' | 'standard' | 'none';
     auto_ban_probe_on_quota?: boolean;
+    client_emulation_mode?: 'off' | 'desktop' | 'cli';
+    client_emulation_prompt_envelope?: boolean;
     log_retention_days?: number;
     thinking_store_enabled?: boolean;
     thinking_retention_days?: number;

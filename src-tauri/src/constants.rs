@@ -226,6 +226,11 @@ pub const OFFICIAL_HUB_VERSION: &str = "2.38.0";
 /// 官方每一个正式版本发布均对应确定的构建提交点，全球正版客户端保持统一，切勿随机变动
 pub const OFFICIAL_HUB_CL: &str = "1035709027";
 
+/// Antigravity 官方 CLI 稳态基线版本与 CL（2026-12-05 实抓成对校准）
+/// 对应出站 User-Agent: antigravity/cli/{OFFICIAL_CLI_VERSION} (aidev_client; os_type=...; arch=...; cl={OFFICIAL_CLI_CL}; auth_method=consumer)
+pub const OFFICIAL_CLI_VERSION: &str = "1.5.24";
+pub const OFFICIAL_CLI_CL: &str = "1035940972";
+
 /// Returns the official Antigravity Hub User-Agent matching the upstream egress signature:
 /// format: "antigravity/hub/{OFFICIAL_HUB_VERSION} (aidev_client; os_type={os}; arch={arch}; cl={OFFICIAL_HUB_CL})"
 /// e.g.: "antigravity/hub/2.32.1 (aidev_client; os_type=windows; arch=amd64; cl=1021296516)"
@@ -254,7 +259,13 @@ pub fn current_egress_user_agent() -> String {
         .clone();
     match override_ua {
         Some(ua) if !ua.trim().is_empty() => sanitize_egress_user_agent(&ua),
-        _ => crate::modules::hub_version::get_current_hub_user_agent(),
+        _ => {
+            if crate::proxy::config::get_client_emulation_mode() == "cli" {
+                crate::modules::hub_version::get_current_cli_user_agent()
+            } else {
+                crate::modules::hub_version::get_current_hub_user_agent()
+            }
+        }
     }
 }
 

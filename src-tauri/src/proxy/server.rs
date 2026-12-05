@@ -531,6 +531,10 @@ impl AxumServer {
         crate::proxy::config::set_auto_ban_probe_on_quota(
             config.experimental.auto_ban_probe_on_quota,
         );
+        crate::proxy::config::set_client_emulation_mode(&config.experimental.client_emulation_mode);
+        crate::proxy::config::set_client_emulation_prompt_envelope(
+            config.experimental.client_emulation_prompt_envelope,
+        );
         tracing::info!("实验性配置已热更新");
     }
 
@@ -592,6 +596,10 @@ impl AxumServer {
         crate::proxy::config::set_request_type_mode(&experimental_config.request_type_mode);
         crate::proxy::config::set_auto_ban_probe_on_quota(
             experimental_config.auto_ban_probe_on_quota,
+        );
+        crate::proxy::config::set_client_emulation_mode(&experimental_config.client_emulation_mode);
+        crate::proxy::config::set_client_emulation_prompt_envelope(
+            experimental_config.client_emulation_prompt_envelope,
         );
         let experimental_state = Arc::new(RwLock::new(experimental_config));
         let debug_logging_state = Arc::new(RwLock::new(debug_logging));
@@ -2538,6 +2546,15 @@ async fn admin_save_config(
     crate::proxy::config::set_request_type_mode(&new_config.proxy.experimental.request_type_mode);
     crate::proxy::config::set_auto_ban_probe_on_quota(
         new_config.proxy.experimental.auto_ban_probe_on_quota,
+    );
+    crate::proxy::config::set_client_emulation_mode(
+        &new_config.proxy.experimental.client_emulation_mode,
+    );
+    crate::proxy::config::set_client_emulation_prompt_envelope(
+        new_config
+            .proxy
+            .experimental
+            .client_emulation_prompt_envelope,
     );
 
     Ok(Json(new_config))

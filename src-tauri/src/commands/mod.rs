@@ -689,6 +689,12 @@ pub async fn save_config(
     crate::proxy::config::set_auto_ban_probe_on_quota(
         config.proxy.experimental.auto_ban_probe_on_quota,
     );
+    crate::proxy::config::set_client_emulation_mode(
+        &config.proxy.experimental.client_emulation_mode,
+    );
+    crate::proxy::config::set_client_emulation_prompt_envelope(
+        config.proxy.experimental.client_emulation_prompt_envelope,
+    );
 
     // 同步监控开关与健康检查日志捕获开关
     let monitor_lock = proxy_state.monitor.read().await;
@@ -749,6 +755,12 @@ pub async fn save_config(
         crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
         crate::proxy::config::set_auto_ban_probe_on_quota(
             config.proxy.experimental.auto_ban_probe_on_quota,
+        );
+        crate::proxy::config::set_client_emulation_mode(
+            &config.proxy.experimental.client_emulation_mode,
+        );
+        crate::proxy::config::set_client_emulation_prompt_envelope(
+            config.proxy.experimental.client_emulation_prompt_envelope,
         );
         // 更新代理池配置
         instance

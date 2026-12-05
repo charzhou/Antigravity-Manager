@@ -1782,7 +1782,7 @@ function Settings() {
                                                     ...formData,
                                                     proxy: {
                                                         ...formData.proxy,
-                                                        hub_platform: e.target.value as 'windows' | 'linux',
+                                                        hub_platform: e.target.value as 'windows' | 'linux' | 'macos',
                                                     }
                                                 });
                                             }}
@@ -1790,6 +1790,7 @@ function Settings() {
                                         >
                                             <option value="windows">{t('proxy.config.hub.platform_windows', { defaultValue: 'Windows x64（默认，已校准）' })}</option>
                                             <option value="linux">{t('proxy.config.hub.platform_linux', { defaultValue: 'Linux x64（可选）' })}</option>
+                                            <option value="macos">{t('proxy.config.hub.platform_macos', { defaultValue: 'macOS Apple Silicon (darwin/arm64)' })}</option>
                                         </select>
                                         {formData.proxy?.hub_platform === 'linux' && (
                                             <p className="text-xs text-amber-700 dark:text-amber-400 mt-1.5">

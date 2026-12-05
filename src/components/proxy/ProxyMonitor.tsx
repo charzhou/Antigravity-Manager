@@ -1067,7 +1067,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         setAppConfig(updatedConfig);
     };
 
-    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'auto_ban_probe_on_quota' | 'thinking_retention_days', value: any) => {
+    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'auto_ban_probe_on_quota' | 'thinking_retention_days' | 'client_emulation_mode' | 'client_emulation_prompt_envelope', value: any) => {
         if (!appConfig) return;
         const currentExp: ExperimentalConfig = appConfig.proxy?.experimental || {
             enable_usage_scaling: true,
@@ -1372,6 +1372,43 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                                     <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
                                         {t('proxy.config.experimental.auto_ban_probe_on_quota_desc', { defaultValue: '开启时正常账号每 6 小时查额度自动探活一次；关闭后仅在手动探测或已封禁/403 账号复检时触发。' })}
                                     </p>
+                                </div>
+                                <div className="pt-1 border-t border-gray-100 dark:border-base-200/70 space-y-2">
+                                    <div>
+                                        <label className="block text-xs font-medium text-gray-600 dark:text-gray-300 mb-1">
+                                            {t('proxy.config.experimental.client_emulation_mode_label', { defaultValue: '官方客户端仿真模式' })}
+                                        </label>
+                                        <select
+                                            className="select select-xs select-bordered bg-gray-50 dark:bg-base-200 border-gray-300 dark:border-base-300 text-gray-800 dark:text-white w-full text-xs"
+                                            value={appConfig.proxy.experimental?.client_emulation_mode || 'off'}
+                                            onChange={(e) => updateExperimentalField('client_emulation_mode', e.target.value)}
+                                        >
+                                            <option value="off">{t('proxy.config.experimental.client_emulation_off', { defaultValue: '关闭 (默认)' })}</option>
+                                            <option value="desktop">{t('proxy.config.experimental.client_emulation_desktop', { defaultValue: 'Desktop 仿真 (Hub 2.38.0 + protojson)' })}</option>
+                                            <option value="cli">{t('proxy.config.experimental.client_emulation_cli', { defaultValue: 'CLI 仿真 (CLI 1.5.24 + 紧凑 JSON)' })}</option>
+                                        </select>
+                                        <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
+                                            {t('proxy.config.experimental.client_emulation_mode_desc', { defaultValue: '统一对齐官方 Desktop 或 CLI 的 UA、trajectory_source、子对象键序、无参数工具与 JSON 序列化风格，并自动压制提示词侧载。' })}
+                                        </p>
+                                    </div>
+                                    {(appConfig.proxy.experimental?.client_emulation_mode || 'off') !== 'off' && (
+                                        <div>
+                                            <label className="flex items-center justify-between gap-2 cursor-pointer">
+                                                <span className="text-xs font-medium text-gray-600 dark:text-gray-300">
+                                                    {t('proxy.config.experimental.client_emulation_prompt_envelope_label', { defaultValue: 'Prompt XML 骨架包裹' })}
+                                                </span>
+                                                <input
+                                                    type="checkbox"
+                                                    className="toggle toggle-xs toggle-primary"
+                                                    checked={appConfig.proxy.experimental?.client_emulation_prompt_envelope ?? false}
+                                                    onChange={(e) => updateExperimentalField('client_emulation_prompt_envelope', e.target.checked)}
+                                                />
+                                            </label>
+                                            <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
+                                                {t('proxy.config.experimental.client_emulation_prompt_envelope_desc', { defaultValue: '将系统提示词包入 <identity> + <user_rules>，并将纯文本用户轮次包入 <USER_REQUEST>（不含动态时间戳以保住 KV Cache）。' })}
+                                            </p>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         </div>

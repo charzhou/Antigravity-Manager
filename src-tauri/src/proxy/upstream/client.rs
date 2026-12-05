@@ -2036,7 +2036,7 @@ impl UpstreamClient {
                 .and_then(|r| r.get("generationConfig"))
                 .and_then(|g| g.get("imageConfig"))
                 .is_some();
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let body_bytes = Self::serialize_upstream_body(&body)?;
         // [Pipeline Replay Guard] 同一请求内对大 body 的上游调用次数封顶：
         // 429/5xx 轮换不再把同一份几百 KB 的报文体反复上传（带宽维度的笛卡尔积）。
         if let Err(call_no) =
@@ -2610,7 +2610,25 @@ impl UpstreamClient {
             let sideloaded =
                 crate::proxy::pipeline::InboundThinkingPipeline::finalize_prompt_sideload(body);
             PromptSanitizer::finalize_prompt_rewrites_after_sideload(body, sideloaded);
+            if method != "countTokens" {
+                crate::proxy::pipeline::InboundThinkingPipeline::apply_client_emulation_prompt_envelope(body);
+            }
         });
+    }
+
+    /// 按当前客户端仿真模式序列化出站 JSON 载荷：
+    /// - `desktop`: 对齐官方 Go `protojson`（逗号后带单空格 `, `，冒号后无空格）
+    /// - `cli` / `off`: 紧凑 JSON（与官方 CLI 实抓一致）
+    pub(crate) fn serialize_upstream_body(body: &Value) -> Result<Vec<u8>, String> {
+        if crate::proxy::config::get_client_emulation_mode() == "desktop" {
+            use serde::Serialize;
+            let mut buf = Vec::with_capacity(4096);
+            let mut ser = serde_json::Serializer::with_formatter(&mut buf, ProtoJsonFormatter);
+            body.serialize(&mut ser).map_err(|e| e.to_string())?;
+            Ok(buf)
+        } else {
+            serde_json::to_vec(body).map_err(|e| e.to_string())
+        }
     }
 
     fn align_request_body(method: &str, body: &mut Value) {
@@ -2675,6 +2693,7 @@ impl UpstreamClient {
         timeout_secs: u64,
     ) -> Result<Value, String> {
         Self::finalize_request_body(method, &mut body);
+        let body_bytes = Self::serialize_upstream_body(&body)?;
         let (client, _proxy_in_flight_guard) = self.try_acquire_client_lease(account_id).await?;
         let ua_header =
             header::HeaderValue::from_str(&self.get_user_agent().await).unwrap_or_else(|e| {
@@ -2699,7 +2718,7 @@ impl UpstreamClient {
                 .header("Content-Type", "application/json")
                 .header(header::USER_AGENT, ua_header.clone())
                 .timeout(Duration::from_secs(timeout_secs))
-                .json(&body)
+                .body(body_bytes.clone())
                 .send()
                 .await
             {
@@ -3774,5 +3793,62 @@ mod tests {
         drop((l0, l1, l2, l3, fresh));
         let pool = upstream.default_client.read().await;
         assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_serialize_upstream_body_matches_desktop_protojson_and_cli_compact() {
+        struct ResetMode(String);
+        impl Drop for ResetMode {
+            fn drop(&mut self) {
+                crate::proxy::config::set_client_emulation_mode(&self.0);
+            }
+        }
+        let _guard = ResetMode(crate::proxy::config::get_client_emulation_mode());
+        let sample = serde_json::json!({
+            "project": "aicode-consumers",
+            "items": [1, 2]
+        });
+
+        crate::proxy::config::set_client_emulation_mode("desktop");
+        let desktop_str =
+            String::from_utf8(UpstreamClient::serialize_upstream_body(&sample).unwrap()).unwrap();
+        assert_eq!(
+            desktop_str,
+            r#"{"project":"aicode-consumers", "items":[1, 2]}"#
+        );
+
+        crate::proxy::config::set_client_emulation_mode("cli");
+        let cli_str =
+            String::from_utf8(UpstreamClient::serialize_upstream_body(&sample).unwrap()).unwrap();
+        assert_eq!(cli_str, r#"{"project":"aicode-consumers","items":[1,2]}"#);
+    }
+}
+
+/// Go `protojson` 风格 JSON 序列化格式器（逗号后带 1 个空格 `, `，冒号后无空格）
+struct ProtoJsonFormatter;
+
+impl serde_json::ser::Formatter for ProtoJsonFormatter {
+    #[inline]
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    #[inline]
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
+    where
+        W: ?Sized + std::io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
     }
 }

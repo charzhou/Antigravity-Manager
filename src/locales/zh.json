@@ -1323,7 +1323,14 @@
                 "payload_mode_full": "完整原文",
                 "log_retention_days_label": "请求日志保留天数",
                 "thinking_retention_days_label": "思考块保留天数（滑动窗口）",
-                "thinking_retention_days_desc": "默认 15 天滑动窗口。只要客户端 sessionID 仍在活跃窗口内，每次请求都会自动刷新过期时间；超过窗口没有请求后才会清理。"
+                "thinking_retention_days_desc": "默认 15 天滑动窗口。只要客户端 sessionID 仍在活跃窗口内，每次请求都会自动刷新过期时间；超过窗口没有请求后才会清理。",
+                "client_emulation_mode_label": "官方客户端仿真模式",
+                "client_emulation_off": "关闭 (默认)",
+                "client_emulation_desktop": "Desktop 仿真 (Hub 2.38.0 + protojson)",
+                "client_emulation_cli": "CLI 仿真 (CLI 1.5.24 + 紧凑 JSON)",
+                "client_emulation_mode_desc": "统一对齐官方 Desktop 或 CLI 的 UA、trajectory_source、子对象键序、无参数工具与 JSON 序列化风格，并自动压制提示词侧载。",
+                "client_emulation_prompt_envelope_label": "Prompt XML 骨架包裹",
+                "client_emulation_prompt_envelope_desc": "将系统提示词包入 <identity> + <user_rules>，并将纯文本用户轮次包入 <USER_REQUEST>（不含动态时间戳以保住 KV Cache）。"
             },
             "opencode_sync": {
                 "card_title": "OpenCode",
@@ -1557,6 +1564,7 @@
                 "platform_label": "客户端 User-Agent 平台",
                 "platform_windows": "Windows x64（默认，已校准）",
                 "platform_linux": "Linux x64（可选）",
+                "platform_macos": "macOS Apple Silicon (darwin/arm64)",
                 "platform_linux_warning": "Linux 从自己的更新清单检查最新版本；实际 User-Agent 的版本与 CL 仍按现有自定义/本地探测规则管理，不会拼接尚未匹配的最新版本。",
                 "detect_success_newer_available_web": "官方已发布新版 v{{latest}}（Web/Docker 模式无法自动提取 CL，当前出站安全沿用 v{{version}}；可在下方成对填写 Version + CL 保存覆盖，或等待新版镜像更新基准）",
                 "banner_newer_available_web": "💡 检测到官方 Hub 已发布新版本 v{{latest}}。Web/Docker 模式无法从本地客户端自动提取 CL；可在上方成对填写 Version 与对应的 CL 并保存，或等待后续镜像更新内置基准。",

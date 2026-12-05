@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 use tracing::{debug, info};
 
-use crate::constants::{OFFICIAL_HUB_CL, OFFICIAL_HUB_VERSION};
+use crate::constants::{
+    OFFICIAL_CLI_CL, OFFICIAL_CLI_VERSION, OFFICIAL_HUB_CL, OFFICIAL_HUB_VERSION,
+};
 
 /// 客户端指纹解析来源
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,25 +101,62 @@ const LINUX_HUB_MANIFEST_URL: &str =
 
 /// Read the selected OS from the active Hub fingerprint (without a separate config read).
 pub fn current_hub_platform() -> &'static str {
-    if get_current_hub_user_agent().contains("os_type=linux;") {
+    let ua = get_current_hub_user_agent();
+    if ua.contains("os_type=linux;") {
         "linux"
+    } else if ua.contains("os_type=darwin;") {
+        "macos"
     } else {
         "windows"
     }
 }
 
+fn normalize_hub_platform(hub_platform: Option<&str>) -> &'static str {
+    match hub_platform.map(str::trim) {
+        Some("linux") => "linux",
+        Some("macos") | Some("darwin") => "macos",
+        _ => "windows",
+    }
+}
+
+fn platform_os_arch(platform: &str) -> (&'static str, &'static str) {
+    match platform {
+        "linux" => ("linux", "amd64"),
+        "macos" | "darwin" => ("darwin", "arm64"),
+        _ => ("windows", "amd64"),
+    }
+}
+
 /// User-selected UA platform. Windows is the default for backward compatibility.
-fn build_hub_user_agent_for_platform(version: &str, cl: &str, linux: bool) -> String {
-    let os_type = if linux { "linux" } else { "windows" };
+fn build_hub_user_agent_for_platform(version: &str, cl: &str, platform: &str) -> String {
+    let (os_type, arch) = platform_os_arch(platform);
     format!(
-        "antigravity/hub/{} (aidev_client; os_type={}; arch=amd64; cl={})",
-        version, os_type, cl
+        "antigravity/hub/{} (aidev_client; os_type={}; arch={}; cl={})",
+        version, os_type, arch, cl
+    )
+}
+
+/// Build an official Antigravity CLI User-Agent for the selected platform.
+pub fn build_cli_user_agent_for_platform(version: &str, cl: &str, platform: &str) -> String {
+    let (os_type, arch) = platform_os_arch(platform);
+    format!(
+        "antigravity/cli/{} (aidev_client; os_type={}; arch={}; cl={}; auth_method=consumer)",
+        version, os_type, arch, cl
     )
 }
 
 /// Preserve the previous Windows default for existing callers.
 pub fn build_hub_user_agent(version: &str, cl: &str) -> String {
-    build_hub_user_agent_for_platform(version, cl, false)
+    build_hub_user_agent_for_platform(version, cl, "windows")
+}
+
+/// 获取当前生效的官方 CLI User-Agent（复用已选平台段，版本号与 CL 使用实抓校准基线）
+pub fn get_current_cli_user_agent() -> String {
+    build_cli_user_agent_for_platform(
+        OFFICIAL_CLI_VERSION,
+        OFFICIAL_CLI_CL,
+        current_hub_platform(),
+    )
 }
 
 /// 官方最新发布是否比当前**硬编码基线**更新。
@@ -482,7 +521,7 @@ pub fn resolve_hub_fingerprint_sync(
     custom_cl: Option<&str>,
     hub_platform: Option<&str>,
 ) -> HubFingerprint {
-    let linux = hub_platform == Some("linux");
+    let platform = normalize_hub_platform(hub_platform);
     let clean_ver = custom_version.map(|s| s.trim()).filter(|s| !s.is_empty());
     let clean_cl = custom_cl.map(|s| s.trim()).filter(|s| !s.is_empty());
 
@@ -491,7 +530,7 @@ pub fn resolve_hub_fingerprint_sync(
         return HubFingerprint {
             version: v.to_string(),
             cl: c.to_string(),
-            user_agent: build_hub_user_agent_for_platform(v, c, linux),
+            user_agent: build_hub_user_agent_for_platform(v, c, platform),
             source: HubFingerprintSource::Custom,
             latest_remote_version: None,
             update_available: false,
@@ -513,7 +552,11 @@ pub fn resolve_hub_fingerprint_sync(
     HubFingerprint {
         version: OFFICIAL_HUB_VERSION.to_string(),
         cl: OFFICIAL_HUB_CL.to_string(),
-        user_agent: build_hub_user_agent_for_platform(OFFICIAL_HUB_VERSION, OFFICIAL_HUB_CL, linux),
+        user_agent: build_hub_user_agent_for_platform(
+            OFFICIAL_HUB_VERSION,
+            OFFICIAL_HUB_CL,
+            platform,
+        ),
         source: HubFingerprintSource::Baseline,
         latest_remote_version: None,
         update_available: false,
@@ -537,9 +580,9 @@ pub async fn resolve_hub_fingerprint_async_with(
     hub_platform: Option<&str>,
     force_remote: bool,
 ) -> HubFingerprint {
-    let linux = hub_platform == Some("linux");
+    let platform = normalize_hub_platform(hub_platform);
     // 异步探测官方最新远程发布版本，用于状态感知与更新提醒
-    let latest_remote_ver = if linux {
+    let latest_remote_ver = if platform == "linux" {
         fetch_latest_linux_hub_version(force_remote).await
     } else {
         fetch_remote_hub_release_with(force_remote)
@@ -557,7 +600,7 @@ pub async fn resolve_hub_fingerprint_async_with(
         return HubFingerprint {
             version: v.to_string(),
             cl: c.to_string(),
-            user_agent: build_hub_user_agent_for_platform(v, c, linux),
+            user_agent: build_hub_user_agent_for_platform(v, c, platform),
             source: HubFingerprintSource::Custom,
             latest_remote_version: latest_remote_ver,
             update_available: update_avail,
@@ -572,7 +615,7 @@ pub async fn resolve_hub_fingerprint_async_with(
         return HubFingerprint {
             version: local_ver.clone(),
             cl: local_cl.clone(),
-            user_agent: build_hub_user_agent_for_platform(&local_ver, &local_cl, linux),
+            user_agent: build_hub_user_agent_for_platform(&local_ver, &local_cl, platform),
             source: HubFingerprintSource::Local,
             latest_remote_version: latest_remote_ver,
             update_available: update_avail,
@@ -587,7 +630,11 @@ pub async fn resolve_hub_fingerprint_async_with(
     HubFingerprint {
         version: OFFICIAL_HUB_VERSION.to_string(),
         cl: OFFICIAL_HUB_CL.to_string(),
-        user_agent: build_hub_user_agent_for_platform(OFFICIAL_HUB_VERSION, OFFICIAL_HUB_CL, linux),
+        user_agent: build_hub_user_agent_for_platform(
+            OFFICIAL_HUB_VERSION,
+            OFFICIAL_HUB_CL,
+            platform,
+        ),
         source: HubFingerprintSource::Baseline,
         latest_remote_version: latest_remote_ver,
         update_available: update_avail,
@@ -724,6 +771,27 @@ mod tests {
     #[test]
     fn test_linux_manifest_feed() {
         assert!(LINUX_HUB_MANIFEST_URL.ends_with("latest-x64-linux.yml"));
+    }
+
+    #[test]
+    fn test_macos_platform_and_cli_user_agent() {
+        let mac_hub = resolve_hub_fingerprint_sync(None, None, Some("macos"));
+        assert_eq!(
+            mac_hub.user_agent,
+            format!(
+                "antigravity/hub/{} (aidev_client; os_type=darwin; arch=arm64; cl={})",
+                OFFICIAL_HUB_VERSION, OFFICIAL_HUB_CL
+            )
+        );
+        let mac_cli =
+            build_cli_user_agent_for_platform(OFFICIAL_CLI_VERSION, OFFICIAL_CLI_CL, "macos");
+        assert_eq!(
+            mac_cli,
+            format!(
+                "antigravity/cli/{} (aidev_client; os_type=darwin; arch=arm64; cl={}; auth_method=consumer)",
+                OFFICIAL_CLI_VERSION, OFFICIAL_CLI_CL
+            )
+        );
     }
 
     #[test]

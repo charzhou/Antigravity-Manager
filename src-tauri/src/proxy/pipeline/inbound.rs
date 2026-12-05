@@ -3228,7 +3228,11 @@ impl InboundThinkingPipeline {
                         .iter()
                         .any(PromptSanitizer::has_restricted_prompt_scope)
                 });
-        let should_sideload = !has_restricted_scope
+        // 官方客户端仿真模式（desktop / cli）严格保持原生 systemInstruction 槽位，
+        // 严禁把系统提示词侧载到 contents[0] 注入网关独有的 `[SYSTEM MANDATE]` 外壳。
+        let emulation_active = crate::proxy::config::get_client_emulation_mode() != "off";
+        let should_sideload = !emulation_active
+            && !has_restricted_scope
             && match mode {
                 crate::proxy::config::PromptSideloadMode::Always => !is_pure_official,
                 crate::proxy::config::PromptSideloadMode::Auto => {
@@ -3398,6 +3402,148 @@ impl InboundThinkingPipeline {
         inserted
     }
 
+    const EMULATION_IDENTITY_XML: &'static str = "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\nYou are working with a USER to solve their task.\nThe USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.\n</identity>";
+
+    /// 官方客户端仿真模式下（`desktop` / `cli` 且开启 `client_emulation_prompt_envelope`）：
+    /// 1. 将原生 `systemInstruction` 包装为官方 `<identity>` + `<user_rules>` XML 骨架（幂等，已有 `<identity>` 时跳过）；
+    /// 2. 将 `contents` 中纯文本 `user` 轮次包装为 `<USER_REQUEST>\n...\n</USER_REQUEST>`（不含动态时间戳，保住多轮 KV Cache；跳过工具回执与多模态）。
+    pub fn apply_client_emulation_prompt_envelope(body: &mut Value) {
+        if crate::proxy::config::get_client_emulation_mode() == "off"
+            || !crate::proxy::config::get_client_emulation_prompt_envelope()
+        {
+            return;
+        }
+        let request = if body.get("request").is_some_and(Value::is_object) {
+            &mut body["request"]
+        } else {
+            body
+        };
+        let Some(req_obj) = request.as_object_mut() else {
+            return;
+        };
+
+        // 1. systemInstruction -> <identity> + <user_rules>
+        if let Some(parts) = req_obj
+            .get_mut("systemInstruction")
+            .and_then(|si| si.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            let mut plain_texts: Vec<String> = Vec::new();
+            let mut non_plain_parts: Vec<Value> = Vec::new();
+            for part in parts.iter() {
+                let is_plain_text = part.as_object().is_some_and(|o| {
+                    o.len() == 1 && o.get("text").and_then(Value::as_str).is_some()
+                });
+                if is_plain_text {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        if !t.trim().is_empty() {
+                            plain_texts.push(t.to_string());
+                        }
+                    }
+                } else {
+                    non_plain_parts.push(part.clone());
+                }
+            }
+            if !plain_texts.is_empty() {
+                let joined = plain_texts.join("\n\n");
+                let trimmed = joined.trim();
+                if !trimmed.contains("<identity>") {
+                    let wrapped = format!(
+                        "{}\n<user_rules>\n{}\n</user_rules>",
+                        Self::EMULATION_IDENTITY_XML,
+                        trimmed
+                    );
+                    let mut next_parts = Vec::with_capacity(1 + non_plain_parts.len());
+                    next_parts.push(json!({ "text": wrapped }));
+                    next_parts.extend(non_plain_parts);
+                    *parts = next_parts;
+                }
+            }
+        }
+
+        // 2. contents[user] 纯文本 part -> <USER_REQUEST>...</USER_REQUEST>
+        if let Some(contents) = req_obj.get_mut("contents").and_then(Value::as_array_mut) {
+            for turn in contents.iter_mut() {
+                if turn.get("role").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                let has_non_text_payload = parts.iter().any(|p| {
+                    p.get("functionResponse").is_some()
+                        || p.get("function_response").is_some()
+                        || p.get("inlineData").is_some()
+                        || p.get("inline_data").is_some()
+                        || p.get("fileData").is_some()
+                        || p.get("file_data").is_some()
+                });
+                if has_non_text_payload {
+                    continue;
+                }
+                for part in parts.iter_mut() {
+                    let is_plain_text = part.as_object().is_some_and(|o| {
+                        o.len() == 1 && o.get("text").and_then(Value::as_str).is_some()
+                    });
+                    if !is_plain_text {
+                        continue;
+                    }
+                    if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty()
+                            && !trimmed.contains("<USER_REQUEST>")
+                            && !trimmed.contains("<SYSTEM_MESSAGE>")
+                        {
+                            part["text"] =
+                                json!(format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", txt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn canonicalize_emulation_function_decl(decl_obj: &mut serde_json::Map<String, Value>) {
+        if let Some(params_obj) = decl_obj
+            .get_mut("parameters")
+            .and_then(Value::as_object_mut)
+        {
+            let empty_props = params_obj
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.is_empty());
+            let empty_req = params_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty());
+            if empty_props && empty_req {
+                params_obj.remove("properties");
+                params_obj.remove("required");
+            }
+            let mut ordered_params = serde_json::Map::new();
+            for key in ["type", "properties", "required"] {
+                if let Some(v) = params_obj.remove(key) {
+                    ordered_params.insert(key.to_string(), v);
+                }
+            }
+            for (k, v) in std::mem::take(params_obj) {
+                ordered_params.insert(k, v);
+            }
+            *params_obj = ordered_params;
+        }
+
+        let mut ordered_decl = serde_json::Map::new();
+        for key in ["name", "description", "parameters"] {
+            if let Some(v) = decl_obj.remove(key) {
+                ordered_decl.insert(key.to_string(), v);
+            }
+        }
+        for (k, v) in std::mem::take(decl_obj) {
+            ordered_decl.insert(k, v);
+        }
+        *decl_obj = ordered_decl;
+    }
+
     /// 统一对齐与规范化 Google Request 内部拓扑结构与稳定前缀（Pipeline First 核心归一）
     pub fn align_google_request_prefix_topology(inner_request: &mut Value) {
         Self::align_google_request_prefix_topology_with_model(inner_request, "", None);
@@ -3565,6 +3711,10 @@ impl InboundThinkingPipeline {
                                                 Value::String(rewritten),
                                             );
                                         }
+                                    }
+
+                                    if crate::proxy::config::get_client_emulation_mode() != "off" {
+                                        Self::canonicalize_emulation_function_decl(&mut decl_obj);
                                     }
 
                                     // 官方 CLI 实抓：全部函数声明合并在**同一个**
@@ -3844,6 +3994,23 @@ impl InboundThinkingPipeline {
 
         // 规范化 generationConfig 内部键序: candidateCount -> maxOutputTokens -> thinkingConfig -> 其余
         let mut canonical_gc = if !gc_obj.is_empty() {
+            if crate::proxy::config::get_client_emulation_mode() != "off" {
+                if let Some(tc_obj) = gc_obj
+                    .get_mut("thinkingConfig")
+                    .and_then(Value::as_object_mut)
+                {
+                    let mut ordered_tc = serde_json::Map::new();
+                    for key in ["includeThoughts", "thinkingLevel", "thinkingBudget"] {
+                        if let Some(v) = tc_obj.remove(key) {
+                            ordered_tc.insert(key.to_string(), v);
+                        }
+                    }
+                    for (k, v) in std::mem::take(tc_obj) {
+                        ordered_tc.insert(k, v);
+                    }
+                    *tc_obj = ordered_tc;
+                }
+            }
             let mut ordered_gc = serde_json::Map::new();
             for key in &[
                 "candidateCount",
@@ -6987,6 +7154,114 @@ mod tests {
             cli_turn["request"]["labels"]["trajectory_source"],
             json!("CORTEX_TRAJECTORY_SOURCE_CLI"),
             "CLI UA 下必须对齐 CLI 实抓值"
+        );
+    }
+
+    #[test]
+    fn test_client_emulation_mode_desktop_and_cli_alignment() {
+        struct EmulationResetGuard {
+            prev_mode: String,
+            prev_env: bool,
+        }
+        impl Drop for EmulationResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::set_client_emulation_mode(&self.prev_mode);
+                crate::proxy::config::set_client_emulation_prompt_envelope(self.prev_env);
+                crate::constants::set_egress_user_agent_override(None);
+            }
+        }
+        let _guard = EmulationResetGuard {
+            prev_mode: crate::proxy::config::get_client_emulation_mode(),
+            prev_env: crate::proxy::config::get_client_emulation_prompt_envelope(),
+        };
+        crate::constants::set_egress_user_agent_override(None);
+
+        // 1. Desktop mode: sub-object key ordering, empty properties stripped, Cascade Client source, XML prompt envelope
+        crate::proxy::config::set_client_emulation_mode("desktop");
+        crate::proxy::config::set_client_emulation_prompt_envelope(true);
+
+        let mut body = json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-hydrogen-medium",
+            "request": {
+                "sessionId": "1234567890",
+                "systemInstruction": {
+                    "role": "user",
+                    "parts": [{ "text": "Follow workspace rules." }]
+                },
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello world" }] },
+                    { "role": "user", "parts": [{ "functionResponse": { "name": "ping", "response": {} } }] }
+                ],
+                "tools": [{
+                    "functionDeclarations": [{
+                        "parameters": { "required": [], "properties": {}, "type": "object" },
+                        "description": "No-arg tool",
+                        "name": "list_plugin_accounts"
+                    }]
+                }],
+                "generationConfig": {
+                    "thinkingConfig": {
+                        "thinkingLevel": "MEDIUM",
+                        "includeThoughts": true
+                    }
+                }
+            }
+        });
+
+        InboundThinkingPipeline::align_official_envelope(&mut body);
+        InboundThinkingPipeline::apply_client_emulation_prompt_envelope(&mut body);
+        // Idempotent second call
+        InboundThinkingPipeline::apply_client_emulation_prompt_envelope(&mut body);
+
+        let req = &body["request"];
+        assert_eq!(
+            req["labels"]["trajectory_source"],
+            json!("CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT")
+        );
+        let decl = &req["tools"][0]["functionDeclarations"][0];
+        let decl_keys: Vec<&String> = decl.as_object().unwrap().keys().collect();
+        assert_eq!(decl_keys, vec!["name", "description", "parameters"]);
+        assert_eq!(decl["parameters"], json!({ "type": "OBJECT" }));
+        let tc_keys: Vec<&String> = req["generationConfig"]["thinkingConfig"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(tc_keys, vec!["includeThoughts", "thinkingLevel"]);
+
+        let si_text = req["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(si_text.starts_with("<identity>\n"));
+        assert!(si_text.contains("<user_rules>\nFollow workspace rules."));
+        assert_eq!(si_text.matches("<identity>").count(), 1, "XML 包裹必须幂等");
+        assert_eq!(
+            req["contents"][0]["parts"][0]["text"],
+            json!("<USER_REQUEST>\nhello world\n</USER_REQUEST>")
+        );
+        assert!(
+            req["contents"][1]["parts"][0]
+                .get("functionResponse")
+                .is_some(),
+            "functionResponse 不得被包裹"
+        );
+
+        // 2. CLI mode: automatically switches UA to antigravity/cli/ and trajectory_source to CLI
+        crate::proxy::config::set_client_emulation_mode("cli");
+        assert!(crate::constants::current_egress_user_agent().starts_with("antigravity/cli/"));
+        let mut cli_body = json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-hydrogen-medium",
+            "request": {
+                "sessionId": "1234567890",
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+            }
+        });
+        InboundThinkingPipeline::align_official_envelope(&mut cli_body);
+        assert_eq!(
+            cli_body["request"]["labels"]["trajectory_source"],
+            json!("CORTEX_TRAJECTORY_SOURCE_CLI")
         );
     }
 

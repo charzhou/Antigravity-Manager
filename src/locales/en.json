@@ -1326,7 +1326,14 @@
                 "payload_mode_full": "Full original",
                 "log_retention_days_label": "Request log retention (days)",
                 "thinking_retention_days_label": "Thinking-store retention (sliding window, days)",
-                "thinking_retention_days_desc": "Default is a 15-day sliding window. While the client session ID stays active, each request refreshes expiry; records are cleaned only after the window lapses with no requests."
+                "thinking_retention_days_desc": "Default is a 15-day sliding window. While the client session ID stays active, each request refreshes expiry; records are cleaned only after the window lapses with no requests.",
+                "client_emulation_mode_label": "Official client emulation",
+                "client_emulation_off": "Off (default)",
+                "client_emulation_desktop": "Desktop (Hub 2.38.0 + protojson)",
+                "client_emulation_cli": "CLI (CLI 1.5.24 + compact JSON)",
+                "client_emulation_mode_desc": "Aligns User-Agent, trajectory_source, nested key order, empty tool parameters, and JSON formatting with official Desktop or CLI captures while suppressing prompt sideloading.",
+                "client_emulation_prompt_envelope_label": "Prompt XML envelope",
+                "client_emulation_prompt_envelope_desc": "Wraps systemInstruction in <identity> + <user_rules> and plain user turns in <USER_REQUEST> (without dynamic timestamps to preserve KV Cache)."
             },
             "opencode_sync": {
                 "card_title": "OpenCode",
@@ -1560,6 +1567,7 @@
                 "platform_label": "Client User-Agent Platform",
                 "platform_windows": "Windows x64 (Default, Calibrated)",
                 "platform_linux": "Linux x64 (Optional)",
+                "platform_macos": "macOS Apple Silicon (darwin/arm64)",
                 "platform_linux_warning": "Linux checks for the latest version from its own update manifest; actual outbound User-Agent version and CL remain managed by existing custom/local detection rules without stitching unverified versions.",
                 "detect_success_newer_available_web": "Official Hub v{{latest}} is available (Web/Docker mode cannot auto-extract CL, so outbound safely retains v{{version}}; enter a paired Version + CL below and save to override, or wait for an updated image baseline).",
                 "banner_newer_available_web": "💡 Official Hub v{{latest}} is available. Web/Docker mode cannot extract CL from a local desktop client; enter a paired Version and matching CL above and save, or wait for a future image baseline update.",

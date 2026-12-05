@@ -337,6 +337,12 @@ pub async fn run_headless_server(
         config.proxy.hub_platform.as_deref(),
     );
     crate::constants::set_egress_user_agent_override(config.proxy.user_agent_override.clone());
+    crate::proxy::config::set_client_emulation_mode(
+        &config.proxy.experimental.client_emulation_mode,
+    );
+    crate::proxy::config::set_client_emulation_prompt_envelope(
+        config.proxy.experimental.client_emulation_prompt_envelope,
+    );
 
     // Start proxy service
     if let Err(e) = commands::proxy::internal_start_proxy_service(
@@ -777,6 +783,12 @@ pub fn run() {
                     );
                     crate::constants::set_egress_user_agent_override(
                         config.proxy.user_agent_override.clone(),
+                    );
+                    crate::proxy::config::set_client_emulation_mode(
+                        &config.proxy.experimental.client_emulation_mode,
+                    );
+                    crate::proxy::config::set_client_emulation_prompt_envelope(
+                        config.proxy.experimental.client_emulation_prompt_envelope,
                     );
                     let state = handle.state::<commands::proxy::ProxyServiceState>();
                     let cf_state = handle.state::<commands::cloudflared::CloudflaredState>();

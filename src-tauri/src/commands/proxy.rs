@@ -388,6 +388,10 @@ pub async fn ensure_admin_server(
     );
     crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
     crate::proxy::config::set_auto_ban_probe_on_quota(config.experimental.auto_ban_probe_on_quota);
+    crate::proxy::config::set_client_emulation_mode(&config.experimental.client_emulation_mode);
+    crate::proxy::config::set_client_emulation_prompt_envelope(
+        config.experimental.client_emulation_prompt_envelope,
+    );
 
     // Ensure monitor exists
     let monitor = {
@@ -551,6 +555,10 @@ pub async fn ensure_admin_server(
     );
     crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
     crate::proxy::config::set_auto_ban_probe_on_quota(config.experimental.auto_ban_probe_on_quota);
+    crate::proxy::config::set_client_emulation_mode(&config.experimental.client_emulation_mode);
+    crate::proxy::config::set_client_emulation_prompt_envelope(
+        config.experimental.client_emulation_prompt_envelope,
+    );
 
     Ok(())
 }

@@ -441,6 +441,8 @@ static GLOBAL_THINKING_MAX_MEMORY_TURNS: OnceLock<RwLock<u32>> = OnceLock::new()
 static GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP: OnceLock<RwLock<bool>> = OnceLock::new();
 static GLOBAL_REQUEST_TYPE_MODE: OnceLock<RwLock<String>> = OnceLock::new();
 static GLOBAL_AUTO_BAN_PROBE_ON_QUOTA: OnceLock<RwLock<bool>> = OnceLock::new();
+static GLOBAL_CLIENT_EMULATION_MODE: OnceLock<RwLock<String>> = OnceLock::new();
+static GLOBAL_CLIENT_EMULATION_PROMPT_ENVELOPE: OnceLock<RwLock<bool>> = OnceLock::new();
 
 fn write_or_init<T: Clone>(slot: &OnceLock<RwLock<T>>, value: T) {
     if let Some(lock) = slot.get() {
@@ -517,6 +519,58 @@ pub fn get_auto_ban_probe_on_quota() -> bool {
 
 pub fn set_auto_ban_probe_on_quota(enabled: bool) {
     write_or_init(&GLOBAL_AUTO_BAN_PROBE_ON_QUOTA, enabled);
+}
+
+fn normalize_client_emulation_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "desktop" => "desktop".to_string(),
+        "cli" => "cli".to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+/// 官方客户端严格仿真模式：`off`（默认）| `desktop` | `cli`
+/// 支持环境变量 `ABV_CLIENT_EMULATION_MODE` 覆写（便于 Docker / Headless 使用）。
+pub fn get_client_emulation_mode() -> String {
+    if let Ok(env_val) = std::env::var("ABV_CLIENT_EMULATION_MODE") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return normalize_client_emulation_mode(trimmed);
+        }
+    }
+    GLOBAL_CLIENT_EMULATION_MODE
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| v.clone())
+        .unwrap_or_else(|| "off".to_string())
+}
+
+pub fn set_client_emulation_mode(mode: &str) {
+    write_or_init(
+        &GLOBAL_CLIENT_EMULATION_MODE,
+        normalize_client_emulation_mode(mode),
+    );
+}
+
+/// 官方客户端仿真模式下是否启用 Prompt XML 骨架包裹（`<identity>`+`<user_rules>` 与 `<USER_REQUEST>`）。
+/// 支持环境变量 `ABV_CLIENT_EMULATION_PROMPT_ENVELOPE`（`true`/`1`/`false`/`0`）覆写。
+pub fn get_client_emulation_prompt_envelope() -> bool {
+    if let Ok(env_val) = std::env::var("ABV_CLIENT_EMULATION_PROMPT_ENVELOPE") {
+        match env_val.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => return true,
+            "false" | "0" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    GLOBAL_CLIENT_EMULATION_PROMPT_ENVELOPE
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| *v)
+        .unwrap_or(false)
+}
+
+pub fn set_client_emulation_prompt_envelope(enabled: bool) {
+    write_or_init(&GLOBAL_CLIENT_EMULATION_PROMPT_ENVELOPE, enabled);
 }
 
 pub fn get_thinking_retention_days() -> u32 {
@@ -885,6 +939,15 @@ pub struct ExperimentalConfig {
     /// 关闭后仅在手动探测或已封禁/403 锁定账号复检时触发探针。
     #[serde(default = "default_true")]
     pub auto_ban_probe_on_quota: bool,
+
+    /// 官方客户端仿真模式：`off`（默认）| `desktop` | `cli`
+    /// 开启后统一对齐子对象键序、无参数工具 schema、JSON 序列化风格、UA 与 trajectory_source，并自动压制 sideload。
+    #[serde(default = "default_client_emulation_mode")]
+    pub client_emulation_mode: String,
+
+    /// 仿真模式下是否将系统提示词和纯文本用户轮次包装为官方 XML 骨架（`<identity>`+`<user_rules>` / `<USER_REQUEST>`）
+    #[serde(default = "default_false")]
+    pub client_emulation_prompt_envelope: bool,
 }
 
 impl Default for ExperimentalConfig {
@@ -905,12 +968,18 @@ impl Default for ExperimentalConfig {
             enable_global_compaction_strip: false,
             request_type_mode: default_request_type_mode(),
             auto_ban_probe_on_quota: true,
+            client_emulation_mode: default_client_emulation_mode(),
+            client_emulation_prompt_envelope: false,
         }
     }
 }
 
 fn default_request_type_mode() -> String {
     "agent".to_string()
+}
+
+fn default_client_emulation_mode() -> String {
+    "off".to_string()
 }
 
 fn default_cowork_compact_threshold() -> u32 {
