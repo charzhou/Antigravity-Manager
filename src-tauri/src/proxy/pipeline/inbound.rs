@@ -2191,6 +2191,16 @@ impl InboundThinkingPipeline {
             }
             if lower.ends_with("-low") || lower.ends_with("-extra-low") || lower.ends_with("-lite")
             {
+                // Bare models (e.g. gemini-4-carbon) have no `-minimal` upstream variant and route to `-low`/`-extra-low`.
+                // Preserve an explicit client/mapping `minimal`/`min` effort instead of bumping it up to `"LOW"`.
+                if raw_effort.is_some_and(|raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+                        "minimal" | "min"
+                    )
+                }) {
+                    return json!("MINIMAL");
+                }
                 return json!("LOW");
             }
             if lower.ends_with("-xhigh") {
@@ -8693,6 +8703,57 @@ mod tests {
         assert_eq!(
             minimal_gc["thinkingConfig"],
             json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
+        );
+
+        // 5. Bare model routing to lowest physical tier (-low) still preserves explicit MINIMAL
+        assert_eq!(
+            crate::proxy::model_specs::resolve_bare_tiered_model_route(
+                "gemini-4-carbon",
+                Some("MINIMAL")
+            ),
+            Some("gemini-4-carbon-low".to_string())
+        );
+
+        let mut carbon_minimal_gc = json!({});
+        InboundThinkingPipeline::configure_inbound_thinking(
+            "gemini-4-carbon-low",
+            &mut carbon_minimal_gc,
+            ClientThinkingSwitch::Enabled,
+            Some("MINIMAL"),
+            None,
+            None,
+        );
+        assert_eq!(
+            carbon_minimal_gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MINIMAL" })
+        );
+
+        let mut carbon_default_gc = json!({});
+        InboundThinkingPipeline::configure_inbound_thinking(
+            "gemini-4-carbon-low",
+            &mut carbon_default_gc,
+            ClientThinkingSwitch::Default,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            carbon_default_gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "LOW" })
+        );
+
+        let mut carbon_high_gc = json!({});
+        InboundThinkingPipeline::configure_inbound_thinking(
+            "gemini-4-carbon-low",
+            &mut carbon_high_gc,
+            ClientThinkingSwitch::Enabled,
+            Some("HIGH"),
+            None,
+            None,
+        );
+        assert_eq!(
+            carbon_high_gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "LOW" })
         );
     }
 
