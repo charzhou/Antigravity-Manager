@@ -3710,14 +3710,17 @@ impl InboundThinkingPipeline {
             labels_map.insert("last_execution_id".to_string(), json!(exec_id.to_string()));
         }
 
-        // trajectory_source：仅在出站指纹为官方 CLI 时声明 CLI 来源，避免与 Hub UA 自相矛盾
-        if !labels_map.contains_key("trajectory_source")
-            && crate::constants::current_egress_user_agent().starts_with("antigravity/cli/")
-        {
-            labels_map.insert(
-                "trajectory_source".to_string(),
-                json!("CORTEX_TRAJECTORY_SOURCE_CLI"),
-            );
+        // trajectory_source：按出站 UA 家族对齐官方实抓枚举：
+        // - `antigravity/cli/` -> `CORTEX_TRAJECTORY_SOURCE_CLI`
+        // - `antigravity/hub/`（Desktop）及其他默认值 -> `CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT`
+        if !labels_map.contains_key("trajectory_source") {
+            let source =
+                if crate::constants::current_egress_user_agent().starts_with("antigravity/cli/") {
+                    "CORTEX_TRAJECTORY_SOURCE_CLI"
+                } else {
+                    "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+                };
+            labels_map.insert("trajectory_source".to_string(), json!(source));
         }
 
         // 动态根据用户请求的目标模型 ID 从官方模型结构体中提取模型代号与元数据
@@ -6960,6 +6963,31 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted, "labels 键序为全量字母序");
+
+        struct ResetUaGuard;
+        impl Drop for ResetUaGuard {
+            fn drop(&mut self) {
+                crate::constants::set_egress_user_agent_override(None);
+            }
+        }
+        let _ua_guard = ResetUaGuard;
+        crate::constants::set_egress_user_agent_override(None);
+        assert_eq!(
+            l1["trajectory_source"],
+            json!("CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"),
+            "Hub UA 下必须对齐 Desktop 实抓值"
+        );
+
+        crate::constants::set_egress_user_agent_override(Some(
+            "antigravity/cli/1.5.24 (aidev_client; os_type=darwin; arch=arm64; cl=1035940972; auth_method=consumer)"
+                .to_string(),
+        ));
+        let cli_turn = build(json!([{ "role": "user", "parts": [{"text": "a"}] }]));
+        assert_eq!(
+            cli_turn["request"]["labels"]["trajectory_source"],
+            json!("CORTEX_TRAJECTORY_SOURCE_CLI"),
+            "CLI UA 下必须对齐 CLI 实抓值"
+        );
     }
 
     #[test]
