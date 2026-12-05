@@ -1,0 +1,73 @@
+name: Docker Image (GHCR)
+
+on:
+  push:
+    branches:
+      - prod
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional extra image tag (defaults to branch name and short SHA)'
+        required: false
+        default: ''
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  REGISTRY: ghcr.io
+
+jobs:
+  docker-amd64:
+    name: Build & Push Docker Image (linux/amd64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: meta
+        shell: bash
+        run: |
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="${REGISTRY}/${OWNER}/antigravity-manager"
+          BRANCH_TAG=$(echo "${GITHUB_REF_NAME}" | tr '/[:upper:]' '-[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::8}"
+
+          TAGS="${IMAGE}:${BRANCH_TAG}"$'\n'"${IMAGE}:${BRANCH_TAG}-${SHORT_SHA}"
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAGS="${TAGS}"$'\n'"${IMAGE}:${{ github.event.inputs.tag }}"
+          fi
+
+          {
+            echo "DOCKER_TAGS<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+          echo "Resolved tags:"
+          echo "${TAGS}"
+
+      - name: Build and push (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.DOCKER_TAGS }}
+          build-args: |
+            USE_MIRROR=false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
